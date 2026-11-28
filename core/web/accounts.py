@@ -37,8 +37,11 @@ class Accounts:
           action TEXT, detail TEXT);
         CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id),
           name TEXT, device_type TEXT, platform TEXT, digest TEXT, created REAL,
-          last_seen REAL, expires REAL, revoked INTEGER NOT NULL DEFAULT 0);
+          last_seen REAL, expires REAL, revoked INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'approved', approved_at REAL, approved_by TEXT,
+          rejected_reason TEXT);
         CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id);
+        CREATE INDEX IF NOT EXISTS devices_status ON devices(status, created);
         CREATE TABLE IF NOT EXISTS service_grants(user_id TEXT REFERENCES users(id),
           service TEXT NOT NULL, created REAL, granted_by TEXT, PRIMARY KEY(user_id, service));
         CREATE INDEX IF NOT EXISTS service_grants_user ON service_grants(user_id);
@@ -52,6 +55,17 @@ class Accounts:
             self.db.execute("ALTER TABLE sessions ADD COLUMN admin_until REAL NOT NULL DEFAULT 0")
         if 'device_id' not in [r[1] for r in self.db.execute("PRAGMA table_info(sessions)")]:
             self.db.execute("ALTER TABLE sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+        # Device-approval migration. Existing rows predate per-device approval
+        # and were already active, so they keep working (status='approved').
+        device_columns = [r[1] for r in self.db.execute("PRAGMA table_info(devices)")]
+        if 'status' not in device_columns:
+            self.db.execute("ALTER TABLE devices ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'")
+        if 'approved_at' not in device_columns:
+            self.db.execute("ALTER TABLE devices ADD COLUMN approved_at REAL")
+        if 'approved_by' not in device_columns:
+            self.db.execute("ALTER TABLE devices ADD COLUMN approved_by TEXT")
+        if 'rejected_reason' not in device_columns:
+            self.db.execute("ALTER TABLE devices ADD COLUMN rejected_reason TEXT")
         if not grants_existed:
             now = time.time()
             for user_id, in self.db.execute("SELECT id FROM users WHERE role IN ('pending','member')"):
@@ -165,7 +179,7 @@ class Accounts:
             row = self.db.execute(
                 "SELECT sessions.user_id,devices.user_id AS device_user FROM sessions "
                 "JOIN devices ON devices.id=? WHERE sessions.token=? AND sessions.expires>? "
-                "AND devices.revoked=0 AND devices.expires>?",
+                "AND devices.status='approved' AND devices.revoked=0 AND devices.expires>?",
                 (device_id, digest, time.time(), time.time()),
             ).fetchone()
             if row is None or row["user_id"] != row["device_user"]:
@@ -212,7 +226,15 @@ class Accounts:
             self.db.execute("UPDATE sessions SET expires=? WHERE token=?", (time.time()+int(seconds), digest))
             return {"profile": self.public(row), "csrf": row["csrf"], "expires_in": int(seconds)}
 
-    def issue_device(self, user_id, name, device_type="desktop", platform=""):
+    def issue_device(self, user_id, name, device_type="desktop", platform="", *, bootstrap=False):
+        """Enroll a device.
+
+        New devices are `pending` by default: the credential exists but is
+        inert until an owner approves the device.  ``bootstrap`` is the only
+        exception and is reserved for the very first owner device (see
+        :meth:`approve_device`); it is still rejected when the account already
+        has an approved device.
+        """
         name = (name or "Desktop").strip()[:80] or "Desktop"
         device_type = (device_type or "desktop").strip().lower()[:32]
         platform = (platform or "").strip()[:120]
@@ -225,16 +247,26 @@ class Accounts:
             ).fetchone()[0]
             if active >= 10:
                 raise ValueError("This account has reached its 10-device limit. Revoke an old device first.")
+            approved = self.db.execute(
+                "SELECT COUNT(*) FROM devices WHERE user_id=? AND status='approved' AND revoked=0 AND expires>?",
+                (user_id, time.time()),
+            ).fetchone()[0]
+            status = "approved" if (bootstrap and approved == 0) else "pending"
+            now = time.time()
             identity, secret = uuid.uuid4().hex, secrets.token_urlsafe(32)
             self.db.execute(
-                "INSERT INTO devices(id,user_id,name,device_type,platform,digest,created,last_seen,expires,revoked) "
-                "VALUES(?,?,?,?,?,?,?,?,?,0)",
+                "INSERT INTO devices(id,user_id,name,device_type,platform,digest,created,last_seen,expires,revoked,status,approved_at,approved_by) "
+                "VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?)",
                 (identity, user_id, name, device_type, platform,
-                 hashlib.sha256(secret.encode()).hexdigest(), time.time(), time.time(), time.time()+90*86400),
+                 hashlib.sha256(secret.encode()).hexdigest(), now, now, now+90*86400,
+                 status, now if status == "approved" else None,
+                 "bootstrap" if status == "approved" else None),
             )
+            if status == "approved":
+                self.audit(user_id, "device_bootstrap_approved", {"device": identity})
         return {"device_id": identity, "credential": identity + "." + secret,
                 "device_name": name, "device_type": device_type, "platform": platform,
-                "expires_in": 90*86400}
+                "status": status, "expires_in": 90*86400}
 
     def device_login(self, credential):
         if not isinstance(credential, str) or len(credential) > 256 or "." not in credential:
@@ -244,18 +276,104 @@ class Accounts:
             raise PermissionError("This device credential is not valid.")
         with self.lock, self.db:
             row = self.db.execute(
-                "SELECT users.*,devices.digest AS device_digest,devices.revoked AS device_revoked,"
-                "devices.expires AS device_expires FROM devices JOIN users ON users.id=devices.user_id "
+                "SELECT users.*,devices.id AS device_id,devices.digest AS device_digest,"
+                "devices.revoked AS device_revoked,devices.expires AS device_expires,"
+                "devices.status AS device_status "
+                "FROM devices JOIN users ON users.id=devices.user_id "
                 "WHERE devices.id=?", (identity,),
             ).fetchone()
             if row is None or row["device_revoked"] or row["device_expires"] <= time.time():
                 raise PermissionError("This device credential has expired or was revoked.")
-            if row["role"] not in ("owner", "member"):
-                raise PermissionError("This account is not approved for access.")
             if not hmac.compare_digest(hashlib.sha256(secret.encode()).hexdigest(), row["device_digest"]):
                 raise PermissionError("This device credential is not valid.")
+            if row["device_status"] == "pending":
+                raise PermissionError("This device is awaiting owner approval. You can check its status but cannot sign in yet.")
+            if row["device_status"] == "rejected":
+                raise PermissionError("This device enrollment was rejected by the account owner.")
+            if row["device_status"] != "approved":
+                raise PermissionError("This device is not approved for access.")
+            if row["role"] not in ("owner", "member"):
+                raise PermissionError("This account is not approved for access.")
             self.db.execute("UPDATE devices SET last_seen=? WHERE id=?", (time.time(), identity))
             return row
+
+    def device_status(self, credential):
+        """Report a device's enrollment status without granting a session."""
+        if not isinstance(credential, str) or len(credential) > 256 or "." not in credential:
+            raise PermissionError("This device credential is not valid.")
+        identity, secret = credential.split(".", 1)
+        if not re.fullmatch(r"[a-f0-9]{32}", identity) or not secret:
+            raise PermissionError("This device credential is not valid.")
+        with self.lock:
+            row = self.db.execute(
+                "SELECT name,status,created,expires,revoked,digest FROM devices WHERE id=?",
+                (identity,),
+            ).fetchone()
+        if row is None or not hmac.compare_digest(
+            hashlib.sha256(secret.encode()).hexdigest(), row["digest"]
+        ):
+            raise PermissionError("This device credential is not valid.")
+        if row["revoked"]:
+            status = "revoked"
+        elif row["expires"] <= time.time():
+            status = "expired"
+        else:
+            status = row["status"]
+        return {"device_id": identity, "device_name": row["name"], "status": status,
+                "created": row["created"], "expires": row["expires"]}
+
+    def pending_devices(self, user_id=None):
+        """List devices awaiting owner approval."""
+        return [device for device in self.devices(user_id)
+                if device["status"] == "pending"]
+
+    def approved_device_count(self, user_id):
+        with self.lock:
+            return self.db.execute(
+                "SELECT COUNT(*) FROM devices WHERE user_id=? AND status='approved' "
+                "AND revoked=0 AND expires>?",
+                (user_id, time.time()),
+            ).fetchone()[0]
+
+    def approve_device(self, device_id, owner_id):
+        """Owner approval of a pending enrollment (caller must reauthenticate)."""
+        with self.lock, self.db:
+            owner = self.db.execute("SELECT role FROM users WHERE id=?", (owner_id,)).fetchone()
+            if owner is None or owner["role"] != "owner":
+                raise PermissionError("Only the host owner can approve devices.")
+            row = self.db.execute("SELECT * FROM devices WHERE id=?", (device_id,)).fetchone()
+            if row is None:
+                raise ValueError("Device not found.")
+            if row["revoked"]:
+                raise ValueError("This device was revoked; it cannot be approved.")
+            if row["status"] == "approved":
+                return self.devices(row["user_id"])
+            if row["status"] != "pending":
+                raise ValueError("Only a pending device can be approved.")
+            self.db.execute(
+                "UPDATE devices SET status='approved',approved_at=?,approved_by=?,rejected_reason=NULL WHERE id=?",
+                (time.time(), owner_id, device_id),
+            )
+            self.audit(owner_id, "device_approved", {"device": device_id, "user": row["user_id"]})
+        return self.devices(row["user_id"])
+
+    def reject_device(self, device_id, owner_id, reason=""):
+        """Owner rejection of a pending enrollment (caller must reauthenticate)."""
+        with self.lock, self.db:
+            owner = self.db.execute("SELECT role FROM users WHERE id=?", (owner_id,)).fetchone()
+            if owner is None or owner["role"] != "owner":
+                raise PermissionError("Only the host owner can reject devices.")
+            row = self.db.execute("SELECT * FROM devices WHERE id=?", (device_id,)).fetchone()
+            if row is None:
+                raise ValueError("Device not found.")
+            if row["status"] != "pending":
+                raise ValueError("Only a pending device can be rejected.")
+            self.db.execute(
+                "UPDATE devices SET status='rejected',revoked=1,rejected_reason=? WHERE id=?",
+                (str(reason)[:500], device_id),
+            )
+            self.audit(owner_id, "device_rejected", {"device": device_id, "user": row["user_id"]})
+        return self.devices(row["user_id"])
 
     def devices(self, user_id=None):
         query, params = "SELECT * FROM devices", []
@@ -267,11 +385,21 @@ class Accounts:
         with self.lock:
             result = []
             for row in self.db.execute(query, params):
-                status = "revoked" if row["revoked"] else "expired" if row["expires"] <= now else "active"
+                if row["revoked"]:
+                    status = "revoked"
+                elif row["expires"] <= now:
+                    status = "expired"
+                elif row["status"] in ("pending", "rejected"):
+                    status = row["status"]
+                else:
+                    status = "active"
                 result.append({"device_id": row["id"], "id": row["id"], "user_id": row["user_id"],
                                "device_name": row["name"], "device_type": row["device_type"],
                                "platform": row["platform"], "created": row["created"],
-                               "last_seen": row["last_seen"], "expires": row["expires"], "status": status})
+                               "last_seen": row["last_seen"], "expires": row["expires"],
+                               "status": status, "approval_status": row["status"],
+                               "approved_at": row["approved_at"], "approved_by": row["approved_by"],
+                               "rejected_reason": row["rejected_reason"] or ""})
             return result
 
     def revoke_device(self, device_id, user_id=None):
@@ -281,6 +409,7 @@ class Accounts:
                 raise ValueError("Device not found.")
             self.db.execute("UPDATE devices SET revoked=1 WHERE id=?", (device_id,))
             self.db.execute("DELETE FROM sessions WHERE device_id=?", (device_id,))
+            self.audit(row["user_id"], "device_revoked", {"device": device_id})
             return row["user_id"]
 
     def revoke_user_devices(self, user_id, except_id=""):

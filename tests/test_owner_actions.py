@@ -15,15 +15,26 @@ def gateway(tmp_path):
     app.close()
 
 
+_DEVICE_CREDENTIALS: dict[tuple[object, str], str] = {}
+
+
 def login(gateway, username):
     if username == "owner" and gateway.accounts.empty():
         gateway.accounts.create(username, PASSWORD, "Owner", first=True)
     elif username != "owner" and not any(p["username"] == username for p in gateway.accounts.profiles()):
         gateway.accounts.create(username, PASSWORD, username.title())
-    status, body, cookie = gateway.dispatch("POST", "/api/login", {
+    payload = {
         "username": username, "password": PASSWORD, "remember_device": True,
-    }, {})
+    }
+    known = _DEVICE_CREDENTIALS.get((gateway, username))
+    if known:
+        # Same physical device signing in again: present the approved
+        # credential instead of enrolling a second pending device.
+        payload["device_credential"] = known
+    status, body, cookie = gateway.dispatch("POST", "/api/login", payload, {})
     assert status == 200
+    if body.get("device_credential"):
+        _DEVICE_CREDENTIALS[(gateway, username)] = body["device_credential"]
     return {"Cookie": cookie.split(";")[0], "X-Core-CSRF": body["csrf"]}, body["profile"]
 
 

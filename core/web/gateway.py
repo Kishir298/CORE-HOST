@@ -150,16 +150,46 @@ class Gateway:
             session, csrf, user = self.accounts.login(body.get("username"), body.get("password"))
             with self.lock: self.attempts[remote].clear()
             result = {"profile": user, "csrf": csrf}
-            if body.get("remember_device"):
+            credential = body.get("device_credential")
+            if credential:
+                # Re-login from a previously approved device: bind the new
+                # session to that device instead of enrolling a duplicate
+                # pending device on every sign-in.
+                device_row = self.accounts.device_login(credential)
+                if device_row["id"] != user["id"]:
+                    raise PermissionError(
+                        "This device credential does not belong to this account."
+                    )
+                self.accounts.bind_session(session, device_row["device_id"])
+                result["device_status"] = "approved"
+                result["device"] = {"device_id": device_row["device_id"]}
+            elif body.get("remember_device"):
+                # The first device of the very first owner is the documented
+                # bootstrap exception. Every later enrollment stays pending
+                # until an owner approves it from an already-approved device.
+                bootstrap = (
+                    user["role"] == "owner"
+                    and self.accounts.approved_device_count(user["id"]) == 0
+                )
                 device = self.accounts.issue_device(
                     user["id"], body.get("device_name"), body.get("device_type", "desktop"),
-                    body.get("platform", ""),
+                    body.get("platform", ""), bootstrap=bootstrap,
                 )
-                self.accounts.bind_session(session, device["device_id"])
+                if device["status"] == "approved":
+                    self.accounts.bind_session(session, device["device_id"])
                 result["device_credential"] = device["credential"]
+                result["device_status"] = device["status"]
                 result["device"] = {key: device[key] for key in ("device_id", "device_name", "device_type", "platform")}
+                if device["status"] == "pending":
+                    result["message"] = (
+                        "This device is pending owner approval. You can sign in "
+                        "and check its status, but not use it until it is approved."
+                    )
             self.accounts.audit(user["id"], "login")
             return 200, result, self.cookie(session, public)
+        if method == "POST" and route == "/api/login/device/status":
+            # Pending devices may check enrollment status without a session.
+            return 200, self.accounts.device_status(body.get("credential")), None
         if method == "POST" and route == "/api/login/device":
             with self.lock:
                 attempts = self.device_attempts[remote]
@@ -202,14 +232,41 @@ class Gateway:
                 raise PermissionError("Host owner access is required.")
             devices = self.accounts.devices(None if everyone else user["id"])
             return 200, {"devices": devices}, None
+        if route == "/api/devices/pending" and method == "GET":
+            if user["role"] != "owner":
+                raise PermissionError("Host owner access is required.")
+            return 200, {"devices": self.accounts.pending_devices()}, None
         if route.startswith("/api/devices/"):
             parts = route.strip("/").split("/")
-            if len(parts) != 4 or parts[3] != "revoke" or method != "POST":
+            if len(parts) != 4 or method != "POST":
                 raise ValueError("Invalid device route.")
-            target = self.accounts.revoke_device(parts[2], None if user["role"] == "owner" else user["id"])
-            self.accounts.audit(user["id"], "device_revoked", {"device": parts[2]})
+            action = parts[3]
+            device_id = parts[2]
+            if action in ("approve", "reject"):
+                if user["role"] != "owner":
+                    raise PermissionError("Host owner access is required.")
+                # Sensitive enrollment decisions require a recent reauthentication.
+                if float(user.get("admin_until") or 0) <= time.time():
+                    raise PermissionError("Reauthenticate as the owner before approving or rejecting devices.")
+                if action == "approve":
+                    devices = self.accounts.approve_device(device_id, user["id"])
+                    self.events.publish([device_id], {
+                        "type": "device.approved", "device_id": device_id,
+                        "message": "This device was approved by the owner.",
+                    })
+                    return 200, {"approved": True, "devices": devices}, None
+                devices = self.accounts.reject_device(device_id, user["id"], body.get("reason", ""))
+                self.events.publish([device_id], {
+                    "type": "session.revoked", "reason": "device_rejected",
+                    "device_id": device_id, "message": "This device enrollment was rejected.",
+                })
+                return 200, {"rejected": True, "devices": devices}, None
+            if action != "revoke":
+                raise ValueError("Invalid device route.")
+            target = self.accounts.revoke_device(device_id, None if user["role"] == "owner" else user["id"])
+            self.accounts.audit(user["id"], "device_revoked", {"device": device_id})
             self.events.publish([target], {"type": "session.revoked", "reason": "device_revoked",
-                                           "device_id": parts[2], "message": "This device was revoked by the account owner."})
+                                           "device_id": device_id, "message": "This device was revoked by the account owner."})
             return 200, {"revoked": True}, None
         # Human-to-human messaging. Available to every approved account and
         # deliberately grants no service, tool or model access.

@@ -133,6 +133,10 @@ class DaemonAuthorizationPDP:
         return self._client
 
     def allowed(self, identity_id: str, permission: str) -> bool:
+        # Resolve the client first: an unsupported transport (or a missing
+        # daemon) must fail with the actionable transport message even when
+        # the wire packages are not installed in this environment.
+        client = self._get_client()
         try:
             from tiviss_security_client import PDPError as WirePDPError
             from tiviss_security_ipc import IPCError
@@ -151,7 +155,7 @@ class DaemonAuthorizationPDP:
             resource=self.resource,
         )
         try:
-            response = self._get_client().decide(request)
+            response = client.decide(request)
         except IPCError as exc:
             raise PDPUnavailableError(
                 f"security daemon unavailable at "
