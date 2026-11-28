@@ -52,7 +52,9 @@ class Gateway:
         self.config_path = self.data / "gateway.json"
         self.lock = threading.RLock()
         parent = Path(__file__).resolve().parents[3]
-        self.config = {"rescs_url": "http://127.0.0.1:8081", "rescs_key": secrets.token_urlsafe(32),
+        self.config = {"security_mode": os.environ.get("CORE_SECURITY_MODE", "embedded"),
+                       "security_enforced": os.environ.get("CORE_SECURITY_ENFORCED", "0") in ("1", "true", "yes"),
+                       "rescs_url": "http://127.0.0.1:8081", "rescs_key": secrets.token_urlsafe(32),
                        "public_origin": "", "roots": {k: str(parent/v[2]) for k,v in CATALOG.items()}, "links": {},
                        "models": {"asis":"", "ascs":"", "tiviss":""}, "profile_models": {}}
         if self.config_path.exists(): self.config.update(json.loads(self.config_path.read_text()))
@@ -206,6 +208,27 @@ class Gateway:
             raise PermissionError("Session verification failed. Reload the page.")
         if method == "GET" and route == "/api/me":
             return 200, {"profile": {k:v for k,v in user.items() if k not in ("csrf", "admin_until")}, "csrf": user["csrf"]}, None
+        if method == "GET" and route == "/api/security":
+            # Read-only security posture. TIVISS is a security subsystem only;
+            # this surface exposes policy/enforcement state and security
+            # events, never an AI chat or model control.
+            devices = self.accounts.devices()
+            approved = [d for d in devices if d.get("approval_status") == "approved" and d.get("status") == "active"]
+            pending = [d for d in devices if d.get("status") == "pending"]
+            events = [event for event in self.accounts.events()
+                      if any(word in str(event.get("action", "")) for word in ("device_", "login", "setup", "password", "access_"))]
+            return 200, {
+                "schema_version": 1,
+                "policy": {
+                    "mode": str(self.config.get("security_mode", "embedded")),
+                    "enforced": bool(self.config.get("security_enforced", False)),
+                    "source": "host configuration (embedded PDP or TIVISS daemon)",
+                },
+                "devices": {"approved": len(approved), "pending": len(pending)},
+                "pending_devices": pending if user["role"] == "owner" else [],
+                "events": events[:50],
+                "capabilities": ["device_approval_v1", "security_status_v1", "security_events_v1"],
+            }, None
         if method == "POST" and route == "/api/logout":
             self.accounts.logout(token)
             return 200, {"signed_out": True}, self.cookie("", public, True)
