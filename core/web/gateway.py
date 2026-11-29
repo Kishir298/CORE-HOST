@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -94,6 +95,53 @@ class Gateway:
             with os.fdopen(fd, "w") as file: json.dump(self.config, file, indent=2)
             Path(path).replace(self.config_path)
 
+
+    # -- RESCS capacity reports -------------------------------------------
+    def _rescs_report_path(self) -> Path:
+        return Path(self.data) / "rescs_report.json"
+
+    def store_rescs_report(self, report: dict) -> dict:
+        """Validate and persist the latest RESCS capacity report."""
+        if not isinstance(report, dict) or report.get("schema_version") != 1:
+            raise ValueError("Unsupported RESCS report schema version.")
+        capacity = report.get("capacity")
+        accounts = report.get("accounts")
+        if not isinstance(capacity, dict) or not isinstance(accounts, dict):
+            raise ValueError("RESCS report requires capacity and accounts objects.")
+        for field in (
+            "total_budget_bytes", "reserved_free_bytes", "available_bytes",
+            "allocated_bytes", "unreserved_remaining_bytes",
+        ):
+            value = capacity.get(field)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"capacity.{field} must be a non-negative integer.")
+        for account, entry in accounts.items():
+            if not isinstance(account, str) or not isinstance(entry, dict):
+                raise ValueError("accounts entries must be objects keyed by account id.")
+            limits = entry.get("limits")
+            usage = entry.get("usage")
+            if not isinstance(limits, dict) or not isinstance(usage, dict):
+                raise ValueError("each account needs limits and usage objects.")
+            for value in list(limits.values()) + list(usage.values()):
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise ValueError("quota values must be non-negative integers.")
+        stored = dict(report)
+        stored["received_at"] = datetime.now(timezone.utc).isoformat()
+        path = self._rescs_report_path()
+        tmp = path.with_suffix(".tmp")
+        with self.lock:
+            tmp.write_text(json.dumps(stored, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        return stored
+
+    def rescs_report(self) -> dict | None:
+        path = self._rescs_report_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
     @staticmethod
     def token(headers):
         cookie = SimpleCookie()
@@ -126,6 +174,16 @@ class Gateway:
                 return 200, {'status':'ready','storage':'ready'}, None
             except ConnectionError:
                 return 503, {'status':'degraded','storage':'unavailable'}, None
+        if method == "POST" and route == "/api/internal/rescs/report":
+            # Service-to-service capacity push. Authenticated with the shared
+            # RESCS key over the loopback/private link, never a user session.
+            authorization = str(headers.get("Authorization", ""))
+            provided = authorization[7:] if authorization.startswith("Bearer ") else ""
+            expected = str(self.config.get("rescs_key") or "")
+            if not expected or not hmac.compare_digest(provided, expected):
+                raise PermissionError("Invalid RESCS report credential.")
+            self.store_rescs_report(body)
+            return 202, {"accepted": True}, None
         if method == "GET" and route == "/api/setup": return 200, {"setup_required": self.accounts.empty()}, None
         if method == "POST" and route == "/api/setup":
             if not hmac.compare_digest(str(body.get("setup_key", "")), self.setup_key) or not self.setup_key:
@@ -183,9 +241,12 @@ class Gateway:
                 result["device_status"] = device["status"]
                 result["device"] = {key: device[key] for key in ("device_id", "device_name", "device_type", "platform")}
                 if device["status"] == "pending":
+                    # The device credential is inert: it is not bound and
+                    # cannot log in until an owner approves the device. The
+                    # password session itself remains a normal account session.
                     result["message"] = (
-                        "This device is pending owner approval. You can sign in "
-                        "and check its status, but not use it until it is approved."
+                        "This device is pending owner approval. Its credential "
+                        "cannot be used until an owner approves it."
                     )
             self.accounts.audit(user["id"], "login")
             return 200, result, self.cookie(session, public)
@@ -227,6 +288,7 @@ class Gateway:
                 "devices": {"approved": len(approved), "pending": len(pending)},
                 "pending_devices": pending if user["role"] == "owner" else [],
                 "events": events[:50],
+                "storage": self.rescs_report() if user["role"] == "owner" else None,
                 "capabilities": ["device_approval_v1", "security_status_v1", "security_events_v1"],
             }, None
         if method == "POST" and route == "/api/logout":
@@ -330,7 +392,7 @@ class Gateway:
             if user['role']!='owner':raise PermissionError("Host owner access is required.")
             if user.get('admin_until',0)<=time.time():raise PermissionError("Re-enter your password to unlock administration for five minutes.")
         if route=='/api/quotas':
-            if method=='GET':return 200, {'quotas':[{'id':p['id'],'username':p['username'],'bytes':self.library.quota(p['id'])} for p in self.accounts.profiles()]}, None
+            if method=='GET':return 200, {'quotas':[{'id':p['id'],'username':p['username'],'bytes':self.library.quota(p['id'])} for p in self.accounts.profiles()], 'capacity': self.rescs_report()}, None
             if method=='POST':
                 target=self.accounts.account_id(body.get('username'))
                 self.library.set_quota(target,body.get('bytes'))
